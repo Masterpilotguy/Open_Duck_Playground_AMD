@@ -4,13 +4,14 @@ Inspired from https://github.com/kscalelabs/mujoco_playground/blob/master/playgr
 """
 
 from pathlib import Path
+import copy
 import math
 from abc import ABC
 import argparse
 import functools
 from datetime import datetime
+import threading
 import time
-from flax.training import orbax_utils
 from tensorboardX import SummaryWriter
 
 import os
@@ -18,7 +19,6 @@ os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")  # suppress TF CUDA/info warn
 from brax.training.agents.ppo import networks as ppo_networks, train as ppo
 from mujoco_playground import wrapper
 from mujoco_playground.config import locomotion_params
-from orbax import checkpoint as ocp
 import jax
 import optax
 
@@ -30,7 +30,8 @@ def _safe_clip_by_global_norm(max_norm):
 
 optax.clip_by_global_norm = _safe_clip_by_global_norm
 
-from playground.common.export_onnx import export_onnx
+from playground.common.async_checkpoint import AsyncCheckpointSaver
+from playground.common.async_eval import AsyncCpuEvaluator
 
 
 class BaseRunner(ABC):
@@ -47,19 +48,28 @@ class BaseRunner(ABC):
         self.env_config = None
         self.env = None
         self.eval_env = None
+        self.eval_env_spec = None
         self.randomizer = None
+        self.randomizer_spec = None
         self.writer = SummaryWriter(log_dir=self.output_dir)
         self.action_size = None
         self.obs_size = None
         self.num_timesteps = args.num_timesteps
         self.restore_checkpoint_path = None
+        self._metrics_lock = threading.Lock()
+        self.use_async_cpu_eval = not getattr(args, "sync_eval", False)
+        self.num_eval_envs = getattr(args, "num_eval_envs", 64)
+        self.async_evaluator = None
+        self._pending_eval_params = {}
         self.best_eval_reward = float("-inf")
         self.best_params = None
         self.best_step = 0
         self.latest_params = None
         self.latest_step = 0
         self.latest_checkpoint_path = ""
-        self.orbax_checkpointer = ocp.PyTreeCheckpointer()
+        self.checkpoint_saver = AsyncCheckpointSaver(
+            max_pending=getattr(args, "max_pending_checkpoints", 4)
+        )
 
         # CSV log for tracking checkpoint performance
         self.summary_csv_path = self.output_dir / "summary.csv"
@@ -82,48 +92,152 @@ class BaseRunner(ABC):
         )
         os.environ["JAX_COMPILATION_CACHE_DIR"] = ".tmp/jax_cache"
 
+    def _build_eval_worker_config(self) -> dict | None:
+        if self.eval_env_spec is None:
+            return None
+
+        env_module, env_class, env_kwargs = self.eval_env_spec
+        if self.randomizer_spec is not None:
+            randomizer_module, randomizer_fn_name = self.randomizer_spec
+        else:
+            randomizer_module, randomizer_fn_name = None, None
+
+        network_factory_kwargs = {}
+        if "network_factory" in self.ppo_params:
+            for k, v in dict(self.ppo_params.network_factory).items():
+                network_factory_kwargs[k] = tuple(v) if isinstance(v, (list, tuple)) else v
+
+        return {
+            "env_module": env_module,
+            "env_class": env_class,
+            "env_kwargs": dict(env_kwargs or {}),
+            "randomizer_module": randomizer_module,
+            "randomizer_fn_name": randomizer_fn_name,
+            "network_factory_kwargs": network_factory_kwargs,
+            "normalize_observations": bool(
+                self.ppo_training_params.get("normalize_observations", True)
+            ),
+            "normalize_observations_std_eps": float(
+                self.ppo_training_params.get("normalize_observations_std_eps", 1e-6)
+            ),
+            "episode_length": int(self.ppo_training_params.get("episode_length", 1000)),
+            "action_repeat": int(self.ppo_training_params.get("action_repeat", 1)),
+            "num_eval_envs": int(self.num_eval_envs),
+            "deterministic_eval": bool(
+                self.ppo_training_params.get("deterministic_eval", False)
+            ),
+            "seed": int(self.ppo_training_params.get("seed", 0)),
+        }
+
+    def _on_async_eval_result(
+        self, step: int, checkpoint_path: str, eval_metrics: dict
+    ) -> None:
+        with self._metrics_lock:
+            host_params = self._pending_eval_params.pop(step, None)
+
+            for metric_name, metric_value in eval_metrics.items():
+                val = float(metric_value)
+                if math.isfinite(val):
+                    self.writer.add_scalar(metric_name, val, step)
+
+            reward = float(eval_metrics.get("eval/episode_reward", float("-inf")))
+            reward_std = float(eval_metrics.get("eval/episode_reward_std", 0.0))
+            eval_time = float(eval_metrics.get("eval/epoch_eval_time", 0.0))
+            eval_sps = float(eval_metrics.get("eval/sps", 0.0))
+
+            print("-----------")
+            print(
+                f"[CPU Eval] STEP: {step} reward: {reward:.3f} reward_std: {reward_std:.3f} "
+                f"({eval_time:.1f}s, {eval_sps:,.0f} SPS)"
+            )
+
+            is_best = False
+            if step > 0 and reward > self.best_eval_reward:
+                self.best_eval_reward = reward
+                if host_params is not None:
+                    self.best_params = host_params
+                self.best_step = step
+                is_best = True
+                print(
+                    f"★ New best evaluation reward: {reward:.3f}! "
+                    "(Will export ONNX at end of run)"
+                )
+
+            try:
+                with open(self.summary_csv_path, "a") as f:
+                    f.write(
+                        f"{step},{reward:.4f},{reward_std:.4f},{checkpoint_path},{is_best}\n"
+                    )
+            except Exception:
+                pass
+
+            print("-----------")
+
     def progress_callback(self, num_steps: int, metrics: dict) -> None:
-        for metric_name, metric_value in metrics.items():
-            # Convert to float, but watch out for 0-dim JAX arrays
-            if math.isfinite(float(metric_value)):
-                self.writer.add_scalar(metric_name, metric_value, num_steps)
+        with self._metrics_lock:
+            for metric_name, metric_value in metrics.items():
+                # Convert to float, but watch out for 0-dim JAX arrays
+                val = float(metric_value)
+                if math.isfinite(val):
+                    self.writer.add_scalar(metric_name, val, num_steps)
 
-        reward = float(metrics.get("eval/episode_reward", float("-inf")))
-        reward_std = float(metrics.get("eval/episode_reward_std", 0.0))
+            if self.async_evaluator is not None:
+                sps = metrics.get("training/sps")
+                loss = metrics.get("training/total_loss")
+                parts = [f"STEP: {num_steps}"]
+                if sps is not None:
+                    parts.append(f"training/sps: {float(sps):,.0f}")
+                if loss is not None:
+                    parts.append(f"total_loss: {float(loss):.4f}")
+                print(" | ".join(parts) + " (CPU eval running asynchronously)")
+                return
 
-        print("-----------")
-        print(f"STEP: {num_steps} reward: {reward:.3f} reward_std: {reward_std:.3f}")
+            reward = float(metrics.get("eval/episode_reward", float("-inf")))
+            reward_std = float(metrics.get("eval/episode_reward_std", 0.0))
 
-        is_best = False
-        # Record best evaluation reward (skip step 0 initial untrained state)
-        if num_steps > 0 and reward > self.best_eval_reward:
-            self.best_eval_reward = reward
-            self.best_params = self.latest_params
-            self.best_step = num_steps
-            is_best = True
-            print(f"★ New best evaluation reward: {reward:.3f}! (Will export ONNX at end of run)")
+            print("-----------")
+            print(f"STEP: {num_steps} reward: {reward:.3f} reward_std: {reward_std:.3f}")
 
-        # Append to summary CSV
-        try:
-            with open(self.summary_csv_path, "a") as f:
-                f.write(f"{num_steps},{reward:.4f},{reward_std:.4f},{self.latest_checkpoint_path},{is_best}\n")
-        except Exception:
-            pass
+            is_best = False
+            # Record best evaluation reward (skip step 0 initial untrained state)
+            if num_steps > 0 and reward > self.best_eval_reward:
+                self.best_eval_reward = reward
+                self.best_params = self.latest_params
+                self.best_step = num_steps
+                is_best = True
+                print(
+                    f"★ New best evaluation reward: {reward:.3f}! "
+                    "(Will export ONNX at end of run)"
+                )
 
-        print("-----------")
+            # Append to summary CSV
+            try:
+                with open(self.summary_csv_path, "a") as f:
+                    f.write(
+                        f"{num_steps},{reward:.4f},{reward_std:.4f},{self.latest_checkpoint_path},{is_best}\n"
+                    )
+            except Exception:
+                pass
+
+            print("-----------")
 
     def policy_params_fn(self, current_step, make_policy, params):
-        # Save raw Orbax checkpoints for training recovery/resuming
-        save_args = orbax_utils.save_args_from_target(params)
+        # Save raw Orbax checkpoints asynchronously on a background CPU thread
         d = datetime.now().strftime("%Y_%m_%d_%H%M%S")
         path = f"{self.output_dir}/{d}_{current_step}"
-        print(f"Saving checkpoint (step: {current_step}): {path}")
-        self.orbax_checkpointer.save(path, params, force=True, save_args=save_args)
+        print(f"Queuing checkpoint (step: {current_step}): {path}")
+        host_params = self.checkpoint_saver.enqueue(path, params, step=current_step)
 
-        # Store latest params for progress_callback to record
-        self.latest_params = params
-        self.latest_step = current_step
-        self.latest_checkpoint_path = path
+        # Store host-RAM snapshot of latest params for progress_callback / async eval
+        with self._metrics_lock:
+            self.latest_params = host_params
+            self.latest_step = current_step
+            self.latest_checkpoint_path = path
+            if self.async_evaluator is not None:
+                self._pending_eval_params[current_step] = host_params
+
+        if self.async_evaluator is not None:
+            self.async_evaluator.enqueue(current_step, path, host_params)
 
     def train(self) -> None:
         self.ppo_params = locomotion_params.brax_ppo_config(
@@ -156,6 +270,7 @@ class BaseRunner(ABC):
 
         # Prevent Welford normalizer std → 0 (0/0 = NaN in obs normalization)
         self.ppo_training_params["normalize_observations_std_eps"] = 1e-6
+        self.ppo_training_params["num_resets_per_eval"] = 0
         self.ppo_training_params["unroll_length"] = 20
         self.ppo_training_params["num_minibatches"] = 32
         self.ppo_training_params["num_updates_per_batch"] = 8
@@ -165,6 +280,30 @@ class BaseRunner(ABC):
         self.ppo_training_params["batch_size"] = num_envs // self.ppo_training_params["num_minibatches"]
         self.ppo_training_params["learning_rate"] = getattr(self.args, "learning_rate", 0.0003)
         self.ppo_training_params["entropy_cost"] = getattr(self.args, "entropy_cost", 0.005)
+
+        eval_worker_config = (
+            self._build_eval_worker_config() if self.use_async_cpu_eval else None
+        )
+        if eval_worker_config is not None:
+            self.ppo_training_params["run_evals"] = False
+            # Brax still instantiates acting.Evaluator even with run_evals=False;
+            # keep its unused GPU eval batch minimal (1 env) and pass a shallow
+            # copy of self.env so BraxDomainRandomizationVmapWrapper mutating
+            # self.env._mjx_model during train reset does not taint eval_env.
+            self.ppo_training_params["num_eval_envs"] = 1
+            train_eval_env = copy.copy(self.env)
+            print(
+                f"Async CPU evaluation enabled "
+                f"({self.num_eval_envs} eval envs on CPU worker)."
+            )
+            self.async_evaluator = AsyncCpuEvaluator(
+                eval_worker_config,
+                on_result=self._on_async_eval_result,
+                max_pending=getattr(self.args, "max_pending_checkpoints", 4),
+            )
+        else:
+            self.ppo_training_params["num_eval_envs"] = self.num_eval_envs
+            train_eval_env = self.eval_env
 
         print(f"PPO params: {self.ppo_training_params}")
 
@@ -179,35 +318,58 @@ class BaseRunner(ABC):
         )
 
         start_time = time.perf_counter()
-        _, params, _ = train_fn(
-            environment=self.env,
-            eval_env=self.eval_env,
-            wrap_env_fn=wrapper.wrap_for_brax_training,
-        )
+        try:
+            _, params, _ = train_fn(
+                environment=self.env,
+                eval_env=train_eval_env,
+                wrap_env_fn=wrapper.wrap_for_brax_training,
+            )
 
-        # Export models to ONNX at end of training
-        d = datetime.now().strftime("%Y_%m_%d_%H%M%S")
-        print("\n--> Exporting final trained policy to ONNX...")
-        final_onnx_path = f"{self.output_dir}/{d}_{self.num_timesteps}_final.onnx"
-        export_onnx(
-            params,
-            self.action_size,
-            self.ppo_params,
-            self.obs_size,
-            output_path=final_onnx_path,
-        )
+            # Flush background checkpoints and async CPU evals before exporting ONNX
+            self.checkpoint_saver.flush()
+            if self.async_evaluator is not None:
+                print("Waiting for pending async CPU evaluations to finish...")
+                self.async_evaluator.flush()
 
-        # Export best policy if recorded and different from final step
-        if self.best_params is not None and self.best_step != self.num_timesteps:
-            print(f"\n--> Exporting best policy (step: {self.best_step}, reward: {self.best_eval_reward:.3f}) to ONNX...")
-            best_onnx_path = f"{self.output_dir}/{d}_{self.best_step}_best.onnx"
+            # Lazy-import ONNX exporter so TensorFlow is not loaded at startup
+            from playground.common.export_onnx import export_onnx
+
+            # Export models to ONNX at end of training
+            d = datetime.now().strftime("%Y_%m_%d_%H%M%S")
+            print("\n--> Exporting final trained policy to ONNX...")
+            final_onnx_path = f"{self.output_dir}/{d}_{self.num_timesteps}_final.onnx"
             export_onnx(
-                self.best_params,
+                params,
                 self.action_size,
                 self.ppo_params,
                 self.obs_size,
-                output_path=best_onnx_path,
+                output_path=final_onnx_path,
             )
+
+            # Export best policy if recorded and different from final step
+            with self._metrics_lock:
+                best_params = self.best_params
+                best_step = self.best_step
+                best_eval_reward = self.best_eval_reward
+
+            if best_params is not None and best_step != self.num_timesteps:
+                print(
+                    f"\n--> Exporting best policy "
+                    f"(step: {best_step}, reward: {best_eval_reward:.3f}) to ONNX..."
+                )
+                best_onnx_path = f"{self.output_dir}/{d}_{best_step}_best.onnx"
+                export_onnx(
+                    best_params,
+                    self.action_size,
+                    self.ppo_params,
+                    self.obs_size,
+                    output_path=best_onnx_path,
+                )
+        finally:
+            if self.async_evaluator is not None:
+                self.async_evaluator.close()
+            self.checkpoint_saver.close()
+            self.writer.close()
 
         elapsed_time = time.perf_counter() - start_time
         overall_sps = self.num_timesteps / elapsed_time if elapsed_time > 0 else 0

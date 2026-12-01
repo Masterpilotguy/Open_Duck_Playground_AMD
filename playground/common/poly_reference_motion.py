@@ -157,7 +157,7 @@ class PolyReferenceMotion:
         # [0:5] L leg pos, [5:11] head/antenna pos, [11:16] R leg pos,
         # [16:21] L leg vel, [21:27] head/antenna vel, [27:32] R leg vel,
         # [32:34] foot contacts (L, R), [34:37] base lin vel, [37:40] base ang vel.
-        self._mirror_perm = jp.array(
+        mirror_perm_np = np.array(
             [
                 11, 12, 13, 14, 15,
                 5, 6, 7, 8, 10, 9,
@@ -169,9 +169,9 @@ class PolyReferenceMotion:
                 34, 35, 36,
                 37, 38, 39,
             ],
-            dtype=jp.int32,
+            dtype=np.int32,
         )
-        self._mirror_signs = jp.array(
+        mirror_signs_np = np.array(
             [
                 -1.0, -1.0, -1.0, 1.0, 1.0,
                 1.0, 1.0, -1.0, -1.0, 1.0, 1.0,
@@ -183,8 +183,63 @@ class PolyReferenceMotion:
                 1.0, -1.0, 1.0,
                 -1.0, 1.0, -1.0,
             ],
-            dtype=self.precomputed.dtype,
+            dtype=np.float32,
         )
+        self._mirror_perm = jp.array(mirror_perm_np, dtype=jp.int32)
+        self._mirror_signs = jp.array(mirror_signs_np, dtype=self.precomputed.dtype)
+
+        # Pre-symmetrize the lookup table once onto the exact union grid
+        # (dys U -dys, dthetas U -dthetas) so get_reference_motion needs only
+        # 1 trilinear lookup instead of 3, even when dy/dtheta grids are asymmetric.
+        def _union_symmetric_grid(vals):
+            arr = np.asarray(vals, dtype=np.float64)
+            combined = np.sort(np.concatenate([arr, -arr]))
+            dedup = [combined[0]]
+            for v in combined[1:]:
+                if abs(v - dedup[-1]) > 1e-9:
+                    dedup.append(v)
+            return np.asarray(dedup, dtype=np.float64)
+
+        def _linear_weights(query, grid):
+            q = np.clip(query, grid[0], grid[-1])
+            i1 = np.clip(np.searchsorted(grid, q, side="right"), 0, len(grid) - 1)
+            i0 = np.maximum(i1 - 1, 0)
+            x0 = grid[i0]
+            x1 = grid[i1]
+            denom = np.maximum(x1 - x0, 1e-8)
+            t = np.clip((q - x0) / denom, 0.0, 1.0)
+            return i0, i1, t
+
+        dys_orig = np.asarray(self.dys, dtype=np.float64)
+        dthetas_orig = np.asarray(self.dthetas, dtype=np.float64)
+        dys_sym = _union_symmetric_grid(dys_orig)
+        dthetas_sym = _union_symmetric_grid(dthetas_orig)
+
+        def _interp_yz(table, y_queries, z_queries):
+            j0, j1, ty = _linear_weights(y_queries, dys_orig)
+            k0, k1, tz = _linear_weights(z_queries, dthetas_orig)
+            ty = ty[None, :, None, None, None]
+            tz = tz[None, None, :, None, None]
+            # Interpolate along y (axis 1), then z (axis 2)
+            t_y = table[:, j0, :, :, :] * (1.0 - ty) + table[:, j1, :, :, :] * ty
+            return t_y[:, :, k0, :, :] * (1.0 - tz) + t_y[:, :, k1, :, :] * tz
+
+        n = self.nb_steps_in_period
+        steps = np.arange(n)
+        half_lo = (steps + n // 2) % n
+        half_hi = (steps + (n + 1) // 2) % n
+
+        ref_a_grid = _interp_yz(precomputed_np, dys_sym, dthetas_sym)
+        ref_b_base = _interp_yz(precomputed_np, -dys_sym, -dthetas_sym)
+        ref_b_grid = 0.5 * (
+            ref_b_base[:, :, :, half_lo, :] + ref_b_base[:, :, :, half_hi, :]
+        )
+        ref_b_mirrored = ref_b_grid[..., mirror_perm_np] * mirror_signs_np
+        precomputed_sym_np = (0.5 * (ref_a_grid + ref_b_mirrored)).astype(np.float32)
+
+        self._dys_sym_jp = jp.array(dys_sym.astype(np.float32))
+        self._dthetas_sym_jp = jp.array(dthetas_sym.astype(np.float32))
+        self.precomputed_sym = jp.array(precomputed_sym_np)
 
         print("[Poly ref data] Done processing")
 
@@ -214,21 +269,29 @@ class PolyReferenceMotion:
     def sample_polynomial(self, t, coeffs):
         return vmap(lambda c: jp.polyval(c, t))(coeffs)
 
-    def _trilinear_raw(self, dx, dy, dtheta, step_idx):
+    def _trilinear_raw(
+        self, dx, dy, dtheta, step_idx, table=None, dys_grid=None, dthetas_grid=None
+    ):
         """Trilinearly interpolate precomputed reference motion over (dx, dy, dtheta)."""
+        if table is None:
+            table = self.precomputed
+        if dys_grid is None:
+            dys_grid = self._dys_jp
+        if dthetas_grid is None:
+            dthetas_grid = self._dthetas_jp
         i0, i1, tx = self._bracket_and_weight(dx, self._dxs_jp)
-        j0, j1, ty = self._bracket_and_weight(dy, self._dys_jp)
-        k0, k1, tz = self._bracket_and_weight(dtheta, self._dthetas_jp)
+        j0, j1, ty = self._bracket_and_weight(dy, dys_grid)
+        k0, k1, tz = self._bracket_and_weight(dtheta, dthetas_grid)
         step_idx = jp.asarray(step_idx, dtype=jp.int32) % self.nb_steps_in_period
 
-        c000 = self.precomputed[i0, j0, k0, step_idx]
-        c001 = self.precomputed[i0, j0, k1, step_idx]
-        c010 = self.precomputed[i0, j1, k0, step_idx]
-        c011 = self.precomputed[i0, j1, k1, step_idx]
-        c100 = self.precomputed[i1, j0, k0, step_idx]
-        c101 = self.precomputed[i1, j0, k1, step_idx]
-        c110 = self.precomputed[i1, j1, k0, step_idx]
-        c111 = self.precomputed[i1, j1, k1, step_idx]
+        c000 = table[i0, j0, k0, step_idx]
+        c001 = table[i0, j0, k1, step_idx]
+        c010 = table[i0, j1, k0, step_idx]
+        c011 = table[i0, j1, k1, step_idx]
+        c100 = table[i1, j0, k0, step_idx]
+        c101 = table[i1, j0, k1, step_idx]
+        c110 = table[i1, j1, k0, step_idx]
+        c111 = table[i1, j1, k1, step_idx]
 
         c00 = c000 * (1.0 - tx) + c100 * tx
         c01 = c001 * (1.0 - tx) + c101 * tx
@@ -244,17 +307,15 @@ class PolyReferenceMotion:
         """Return L/R mirror-symmetrized reference motion at command (dx, dy, dtheta) and step i."""
         n = self.nb_steps_in_period
         step_idx = jp.asarray(i, dtype=jp.int32) % n
-        ref_a = self._trilinear_raw(dx, dy, dtheta, step_idx)
-
-        half_lo = (step_idx + n // 2) % n
-        half_hi = (step_idx + (n + 1) // 2) % n
-        ref_b = 0.5 * (
-            self._trilinear_raw(dx, -dy, -dtheta, half_lo)
-            + self._trilinear_raw(dx, -dy, -dtheta, half_hi)
+        ref = self._trilinear_raw(
+            dx,
+            dy,
+            dtheta,
+            step_idx,
+            table=self.precomputed_sym,
+            dys_grid=self._dys_sym_jp,
+            dthetas_grid=self._dthetas_sym_jp,
         )
-        ref_b_mirrored = ref_b[self._mirror_perm] * self._mirror_signs
-
-        ref = 0.5 * (ref_a + ref_b_mirrored)
         contacts = (ref[32:34] >= 0.5).astype(ref.dtype)
         return ref.at[32:34].set(contacts)
 

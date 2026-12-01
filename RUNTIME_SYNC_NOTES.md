@@ -2,7 +2,7 @@
 
 Saved reference of all changes needed in `/home/masterpilotguy/Open_Duck_Mini_Runtime` to match the updated training environment in `/home/masterpilotguy/Open_Duck_Playground_AMD` (`playground/my_duck_mini`).
 
-> **Status:** Pinned for later — no edits have been made to `Open_Duck_Mini_Runtime` yet.
+> **Status:** Applied to `Open_Duck_Mini_Runtime` (Items 1–6 + Item 7 Option 1). Pending on-robot `raw_imu.py` gravity sign check.
 
 ---
 

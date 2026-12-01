@@ -23,8 +23,15 @@ class OpenDuckMiniV2Runner(BaseRunner):
 
         self.env_config = self.env_file[0].default_config()
         self.env = self.env_file[1](task=args.task)
-        self.eval_env = self.env_file[1](task=args.task)
+        self.eval_env_spec = (
+            self.env_file[0].__name__,
+            self.env_file[1].__name__,
+            {"task": args.task},
+        )
         self.randomizer = randomize.domain_randomize
+        self.randomizer_spec = (randomize.__name__, "domain_randomize")
+        if not self.use_async_cpu_eval:
+            self.eval_env = self.env_file[1](task=args.task)
         self.action_size = self.env.action_size
         self.obs_size = int(
             self.env.observation_size["state"][0]
@@ -56,6 +63,18 @@ def main() -> None:
         type=str,
         default=None,
         help="Resume training from this checkpoint",
+    )
+    parser.add_argument(
+        "--num_eval_envs",
+        type=int,
+        default=64,
+        help="Number of parallel evaluation environments (default: 64)",
+    )
+    parser.add_argument(
+        "--sync_eval",
+        action="store_true",
+        default=False,
+        help="Disable async CPU evaluation and run synchronous GPU evaluation instead",
     )
     # parser.add_argument(
     #     "--debug", action="store_true", help="Run in debug mode with minimal parameters"

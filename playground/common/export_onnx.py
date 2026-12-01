@@ -1,4 +1,7 @@
 
+import os
+import shutil
+
 import tensorflow as tf
 from tensorflow.keras import layers
 import tf2onnx
@@ -173,7 +176,6 @@ def export_onnx(
     )
 
     # For Antoine :)
-    model_proto, _ = tf2onnx.convert.from_keras(
-        tf_policy_network, input_signature=spec, opset=11, output_path="ONNX.onnx"
-    )
+    if os.path.abspath(output_path) != os.path.abspath("ONNX.onnx"):
+        shutil.copy2(output_path, "ONNX.onnx")
     return
